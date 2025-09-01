@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+"""
+空き家レーダー（仕入れ優先度AI）— MVP
+Author: ChatGPT
+Usage: streamlit run akiya_radar_app.py
+"""
+import re
+import datetime as dt
+import pandas as pd
+import numpy as np
+import streamlit as st
+from urllib.parse import urlparse, parse_qs
+from typing import Optional
+
+APP_TITLE = "空き家レーダー（仕入れ優先度AI）— MVP"
+NOW_YEAR = 2025
+
+# ---------- URLヘルパー ----------
+def to_direct_csv_url(url: str) -> str:
+    if not isinstance(url, str) or url.strip() == "":
+        return url
+    u = url.strip()
+    m = re.search(r"docs\.google\.com/spreadsheets/d/([a-zA-Z0-9-_]+)", u)
+    if m:
+        sheet_id = m.group(1)
+        gid_match = re.search(r"[#&?]gid=([0-9]+)", u)
+        gid = gid_match.group(1) if gid_match else "0"
+        return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    m = re.search(r"drive\.google\.com/file/d/([a-zA-Z0-9-_]+)", u)
+    if m:
+        file_id = m.group(1)
+        return f"https://drive.google.com/uc?export=download&id={file_id}"
+    if "drive.google.com/open" in u or "drive.google.com/uc" in u:
+        parsed = urlparse(u)
+        q = parse_qs(parsed.query)
+        if "id" in q:
+            return f"https://drive.google.com/uc?export=download&id={q['id'][0]}"
+    if "dropbox.com" in u:
+        if "dl=0" in u or "dl=1" in u:
+            return u.replace("dl=0", "dl=1")
+        return u + ("&dl=1" if "?" in u else "?dl=1")
+    if "1drv.ms" in u or "onedrive.live.com" in u:
+        return u + ("&download=1" if "?" in u else "?download=1")
+    return u
+
+def read_csv_from_url(url: str) -> pd.DataFrame:
+    direct = to_direct_csv_url(url)
+    for enc in [None, "utf-8-sig", "cp932"]:
+        try:
+            return pd.read_csv(direct, encoding=enc) if enc else pd.read_csv(direct)
+        except Exception:
+            pass
+    raise RuntimeError("CSVの取得に失敗しました")
+
+# ---------- ユーティリティ ----------
+def safe_float(x, default=np.nan):
+    try:
+        if pd.isna(x):
+            return default
+        return float(x)
+    except Exception:
+        return default
+
+def derive_age(row) -> Optional[int]:
+    by = row.get("築年（西暦）", np.nan)
+    if pd.notna(by):
+        try:
+            return max(0, NOW_YEAR - int(by))
+        except Exception:
+            pass
+    by2 = row.get("築年数", np.nan)
+    if pd.notna(by2):
+        try:
+            return int(by2)
+        except Exception:
+            pass
+    return np.nan
+
+def infer_reno_level(age: float, explicit_level: str) -> str:
+    if isinstance(explicit_level, str) and explicit_level.strip() != "":
+        return explicit_level
+    if pd.isna(age):
+        return "表層"
+    age = float(age)
+    if age < 15: return "表層"
+    elif age < 30: return "部分"
+    else: return "全面"
+
+def reno_cost_by_level(level: str, area_m2: float, unit_surface: float, unit_partial: float, unit_full: float) -> float:
+    area_m2 = area_m2 if not pd.isna(area_m2) else 65.0
+    if level == "表層": return unit_surface * area_m2
+    elif level == "部分": return unit_partial * area_m2
+    else: return unit_full * area_m2
+
+def heuristic_unit_price(age: float, walk_min: float, base_unit: float = 30.0) -> float:
+    if pd.isna(age): age = 25
+    if pd.isna(walk_min): walk_min = 20.0
+    unit = base_unit - 0.5*float(age) - 1.5*(float(walk_min)/5.0)
+    return float(np.clip(unit, 10.0, 80.0))
+
+def calc_score(df: pd.DataFrame, w_margin_pct: float = 0.7, w_margin_yen: float = 0.3) -> pd.Series:
+    x1 = df["粗利率"].astype(float)
+    x2 = df["粗利_万円"].astype(float)
+    def zscore(x):
+        if x.std(ddof=0) == 0 or np.isnan(x.std(ddof=0)):
+            return pd.Series(np.zeros(len(x)), index=x.index)
+        return (x - x.mean())/(x.std(ddof=0)+1e-9)
+    z1 = zscore(x1.fillna(0))
+    z2 = zscore(x2.fillna(0))
+    s = w_margin_pct*z1 + w_margin_yen*z2
+    s = 50 + 20*(s - s.min())/(s.max() - s.min() + 1e-9)
+    return s.clip(0, 100)
+
+# ---------- UI ----------
+st.set_page_config(page_title=APP_TITLE, layout="wide")
+st.title(APP_TITLE)
+st.caption("CSV（ローカル or 外部URL）から“仕入れ優先度”をスコアリング（学習なし/あり）")
+
+with st.sidebar:
+    st.header("パラメータ")
+    discount = st.slider("交渉ディスカウント率（%）", 0, 30, 10, step=1) / 100.0
+    other_rate = st.slider("諸経費率（%｜仲介・登記・税など）", 0, 20, 6, step=1) / 100.0
+    st.subheader("改修 単価（万円/㎡）")
+    unit_surface = st.number_input("表層（クロス・床 等）", min_value=0.0, value=1.2, step=0.1, format="%.1f")
+    unit_partial = st.number_input("部分（キッチン・水回り 等）", min_value=0.0, value=3.0, step=0.1, format="%.1f")
+    unit_full   = st.number_input("全面（スケルトン・配管含む）", min_value=0.0, value=6.5, step=0.1, format="%.1f")
+    st.subheader("販売単価（学習なし）")
+    base_unit = st.number_input("基準 単価（万円/㎡）", min_value=5.0, value=30.0, step=0.5, format="%.1f")
+    st.subheader("しきい値 / アラート")
+    min_margin_m = st.number_input("最低 粗利（万円）", min_value=0.0, value=300.0, step=10.0, format="%.1f")
+    min_margin_pct = st.number_input("最低 粗利率（%）", min_value=0.0, value=18.0, step=1.0, format="%.1f") / 100.0
+    topk = st.number_input("上位件数（通知用）", min_value=1, value=5, step=1)
+
+st.markdown("### データの取得方法を選択")
+tab1, tab2 = st.tabs(["📁 ファイルをアップロード", "🌐 外部から取得（URL）"])
+
+c_file = r_file = None
+c_url = r_url = ""
+
+with tab1:
+    st.markdown("**候補CSV** と **成約事例CSV（任意）** をアップロードしてください。")
+    c_file = st.file_uploader("物件候補CSVを選択", type=["csv"], key="c_file")
+    r_file = st.file_uploader("成約事例CSVを選択（任意）", type=["csv"], key="r_file")
+
+with tab2:
+    st.markdown("共有リンクを貼るだけでOK。Google Sheets/Drive、Dropbox、OneDrive、S3等に対応。")
+    c_url = st.text_input("物件候補CSVのURL", placeholder="例）https://docs.google.com/spreadsheets/d/...#gid=0")
+    r_url = st.text_input("成約事例CSVのURL（任意）", placeholder="例）https://drive.google.com/file/d/.../view?usp=sharing")
+    if st.button("URLから読み込む"):
+        st.session_state["c_url_val"] = c_url
+        st.session_state["r_url_val"] = r_url
+
+if "c_url_val" in st.session_state and not st.session_state["c_url_val"]:
+    st.session_state.pop("c_url_val")
+if "r_url_val" in st.session_state and st.session_state.get("r_url_val","") == "":
+    st.session_state.pop("r_url_val", None)
+
+use_learning = False
+ref_df = None
+df = None
+
+if c_file is not None:
+    try:
+        df = pd.read_csv(c_file)
+        st.success("候補CSV（アップロード）を読み込みました。")
+    except Exception as e:
+        st.error(f"候補CSVの読み込みでエラー（アップロード）: {e}")
+elif "c_url_val" in st.session_state:
+    try:
+        df = read_csv_from_url(st.session_state["c_url_val"])
+        st.success("候補CSV（URL）を読み込みました。")
+    except Exception as e:
+        st.error(f"候補CSVの読み込みでエラー（URL）: {e}")
+
+if r_file is not None:
+    try:
+        ref_df = pd.read_csv(r_file)
+        use_learning = "成約価格_万円" in ref_df.columns
+        st.info("成約事例（アップロード）を読み込みました。")
+    except Exception as e:
+        st.warning(f"成約事例CSVの読み込みでエラー（アップロード）: {e}")
+elif "r_url_val" in st.session_state:
+    try:
+        ref_df = read_csv_from_url(st.session_state["r_url_val"])
+        use_learning = isinstance(ref_df, pd.DataFrame) and "成約価格_万円" in ref_df.columns
+        st.info("成約事例（URL）を読み込みました。")
+    except Exception as e:
+        st.warning(f"成約事例CSVの読み込みでエラー（URL）: {e}")
+
+if df is not None:
+    required = ["物件ID","住所","エリア","駅徒歩分","延床面積_m2","想定仕入価格_万円"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        st.error(f"必須カラムが不足: {missing}")
+        st.stop()
+
+    df["築年数_auto"] = df.apply(derive_age, axis=1)
+    df["改修レベル_auto"] = df.apply(lambda r: infer_reno_level(r["築年数_auto"], r.get("改修レベル", "")), axis=1)
+
+    for col in ["延床面積_m2","土地面積_m2","駅徒歩分","想定仕入価格_万円"]:
+        if col in df.columns: df[col] = df[col].apply(safe_float)
+
+    df["仕入価格_万円"] = df["想定仕入価格_万円"] * (1.0 - discount)
+    df["諸経費_万円"] = df["仕入価格_万円"] * other_rate
+    df["改修費_万円"] = df.apply(lambda r: reno_cost_by_level(
+        r["改修レベル_auto"], r.get("延床面積_m2", np.nan),
+        unit_surface, unit_partial, unit_full
+    ), axis=1)
+
+    if use_learning and isinstance(ref_df, pd.DataFrame):
+        from sklearn.compose import ColumnTransformer
+        from sklearn.preprocessing import OneHotEncoder
+        from sklearn.pipeline import Pipeline
+        from sklearn.linear_model import Ridge
+        st.info("成約事例から単価モデルを学習中（Ridge）…")
+        ref_df = ref_df.copy()
+        ref_df["築年数_auto"] = ref_df.apply(derive_age, axis=1)
+        x_cols = []
+        for c in ["エリア","構造","間取り"]:
+            if c in ref_df.columns: x_cols.append(c)
+        for c in ["駅徒歩分","延床面積_m2","土地面積_m2","築年数","築年（西暦）"]:
+            if c in ref_df.columns: x_cols.append(c)
+        if "築年（西暦）" in x_cols: x_cols.remove("築年（西暦）")
+        if "築年数" not in x_cols: x_cols.append("築年数_auto")
+
+        ref_df = ref_df.dropna(subset=["成約価格_万円"])
+        X = ref_df[x_cols].copy()
+        y = ref_df["成約価格_万円"].astype(float)
+        cat_cols = X.select_dtypes(include=["object"]).columns.tolist()
+        num_cols = [c for c in X.columns if c not in cat_cols]
+        X = X.fillna({**{c: "不明" for c in cat_cols}, **{c: X[c].median() for c in num_cols}})
+        model = Pipeline([
+            ("pre", ColumnTransformer([
+                ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
+                ("num", "passthrough", num_cols),
+            ])),
+            ("reg", Ridge(alpha=1.0, random_state=42))
+        ])
+        model.fit(X, y)
+
+        df["築年数_for_model"] = df["築年数_auto"]
+        Xc = pd.DataFrame()
+        for c in x_cols:
+            if c in df.columns: Xc[c] = df[c]
+            elif c == "築年数_auto" and "築年数_for_model" in df.columns:
+                Xc[c] = df["築年数_for_model"]
+        cat_cols_c = Xc.select_dtypes(include=["object"]).columns.tolist()
+        num_cols_c = [c for c in Xc.columns if c not in cat_cols_c]
+        Xc = Xc.fillna({**{c: "不明" for c in cat_cols_c}, **{c: Xc[c].median() for c in num_cols_c}})
+        df["推定販売価格_万円"] = model.predict(Xc).astype(float)
+    else:
+        df["単価_万円毎平米"] = df.apply(lambda r: heuristic_unit_price(
+            age=r.get("築年数_auto", np.nan), walk_min=r.get("駅徒歩分", np.nan), base_unit=base_unit
+        ), axis=1)
+        df["推定販売価格_万円"] = df["単価_万円毎平米"] * df["延床面積_m2"].fillna(65.0)
+
+    df["原価合計_万円"] = df["仕入価格_万円"] + df["改修費_万円"] + df["諸経費_万円"]
+    df["粗利_万円"] = df["推定販売価格_万円"] - df["原価合計_万円"]
+    df["粗利率"] = df["粗利_万円"] / df["原価合計_万円"].replace(0, np.nan)
+    df["利益スコア"] = calc_score(df)
+    df["基準クリア"] = (df["粗利_万円"] >= min_margin_m) & (df["粗利率"] >= min_margin_pct)
+
+    st.success(f"スコアリング完了：{len(df)}件")
+    st.dataframe(df.sort_values(["基準クリア","利益スコア"], ascending=[False, False]).reset_index(drop=True))
+
+    csv = df.to_csv(index=False).encode("utf-8-sig")
+    st.download_button("結果CSVをダウンロード", data=csv, file_name=f"空き家レーダー結果_{dt.date.today().isoformat()}.csv", mime="text/csv")
+
+    st.markdown("### 3) 通知メモ（Slack/メール貼り付け用）")
+    top = df.sort_values(["基準クリア","利益スコア"], ascending=[False, False]).head(int(topk))
+    lines = []
+    for _, r in top.iterrows():
+        try:
+            line = (f"・{r.get('物件ID','ID不明')}｜{r.get('住所','住所不明')} "
+                    f"粗利 {r['粗利_万円']:.0f} 万円（{r['粗利率']*100:.1f}%） "
+                    f"仕入 {r['仕入価格_万円']:.0f} / 改修 {r['改修費_万円']:.0f} / 諸経費 {r['諸経費_万円']:.0f} "
+                    f"→ 推定販売 {r['推定販売価格_万円']:.0f}｜スコア {r['利益スコア']:.0f}")
+        except Exception:
+            line = "・項目不足のため生成できませんでした"
+        lines.append(line)
+    memo = "【空き家レーダー Top案件】\n" + "\n".join(lines) if len(lines) else "候補なし"
+    st.text_area("コピペ用メモ", value=memo, height=160)
+
+    with st.expander("（参考）URLの貼り方・対応サービス"):
+        st.markdown("""
+- **Google Sheets**：`.../edit#gid=...` → 自動で `export?format=csv&gid=...` に変換  
+- **Google Drive**：`.../file/d/<ID>/view` → 自動で `uc?export=download&id=<ID>` に変換  
+- **Dropbox**：`...?dl=0` → `...?dl=1` に変換  
+- **OneDrive**：共有URLに `?download=1` を付与  
+- **S3/GCS/GitHub raw**：CSV直リンクでOK  
+> 認証が必要なURLは未対応。リンク先は閲覧可にしてください。
+""")
+else:
+    st.info("上部タブで CSV をアップロード、または URL を入力して読み込んでください。")
